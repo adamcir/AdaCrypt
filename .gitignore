@@ -1,0 +1,10 @@
+adacrypt
+*.amk
+*.key
+*.bin
+*.adc
+*.o
+message.txt
+recovered.txt
+keys/
+private/
