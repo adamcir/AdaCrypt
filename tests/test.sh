@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+./adacrypt selftest
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 ./adacrypt keygen "$d/key.amk"
