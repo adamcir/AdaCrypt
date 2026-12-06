@@ -14,7 +14,7 @@
 #define LIMIT (16u*1024u*1024u)
 #define HEADER 40u
 #define TAG 64u
-static const unsigned char magic[8]={'A','C','M','K','P','3',1,0};
+static const unsigned char magic[8]={'A','C','M','K','P','3',2,0};
 
 static unsigned char *load(const char *path, size_t *n, size_t max) {
     FILE *f=fopen(path,"rb");
@@ -56,20 +56,69 @@ static int derive(const unsigned char *mk,const unsigned char *salt,
     EVP_PKEY_CTX_free(c);return ok;
 }
 
-/* K3 is a ChaCha20 stream under a fresh per-message derived key.
-   The 16-byte OpenSSL IV is zero: safe only with unique derived keys. */
-static int stream(const unsigned char *key,unsigned char *out,size_t n) {
-    EVP_CIPHER_CTX *c=EVP_CIPHER_CTX_new();
-    unsigned char iv[16]={0}, zeros[4096]={0}, tail[16];
-    int written=0;
-    int ok=c && EVP_EncryptInit_ex(c,EVP_chacha20(),NULL,key,iv)>0;
-    for(size_t i=0;ok && i<n;) {
-        int chunk=(int)((n-i)>sizeof zeros?sizeof zeros:n-i);
-        ok=EVP_EncryptUpdate(c,out+i,&written,zeros,chunk)>0 && written==chunk;
-        i+=(size_t)chunk;
+/* Threefish-512, 72 rounds, little-endian words, zero tweak.
+ * Counter mode under an independently derived per-message key. */
+static uint64_t le64(const unsigned char *p) {
+    uint64_t v=0;
+    for(unsigned i=0;i<8;i++) v|=(uint64_t)p[i]<<(8*i);
+    return v;
+}
+static void put64(unsigned char *p,uint64_t v) {
+    for(unsigned i=0;i<8;i++) p[i]=(unsigned char)(v>>(8*i));
+}
+static uint64_t rotl(uint64_t x,unsigned n) {
+    return (x<<n)|(x>>(64-n));
+}
+static void threefish(const unsigned char key[64],
+                      const unsigned char input[64],unsigned char out[64]) {
+    static const unsigned R[8][4]={
+        {46,36,19,37},{33,27,14,42},{17,49,36,39},{44,9,54,56},
+        {39,30,34,24},{13,50,10,17},{25,29,39,43},{8,35,56,22}};
+    static const unsigned P[8]={2,1,4,7,6,5,0,3};
+    uint64_t k[9],x[8],y[8];
+    k[8]=UINT64_C(0x1BD11BDAA9FC1A22);
+    for(unsigned i=0;i<8;i++) {
+        k[i]=le64(key+8*i); k[8]^=k[i]; x[i]=le64(input+8*i);
     }
-    if(ok) ok=EVP_EncryptFinal_ex(c,tail,&written)>0 && written==0;
-    EVP_CIPHER_CTX_free(c);return ok;
+    for(unsigned d=0;d<=72;d++) {
+        if(d%4==0) {
+            unsigned q=d/4;
+            for(unsigned i=0;i<8;i++) x[i]+=k[(q+i)%9];
+            x[7]+=q; /* tweak words are zero */
+        }
+        if(d==72) break;
+        for(unsigned j=0;j<4;j++) {
+            x[2*j]+=x[2*j+1];
+            x[2*j+1]=rotl(x[2*j+1],R[d%8][j])^x[2*j];
+        }
+        for(unsigned i=0;i<8;i++) y[i]=x[P[i]];
+        memcpy(x,y,sizeof x);
+    }
+    for(unsigned i=0;i<8;i++) put64(out+8*i,x[i]);
+    OPENSSL_cleanse(k,sizeof k); OPENSSL_cleanse(x,sizeof x);
+    OPENSSL_cleanse(y,sizeof y);
+}
+static int stream(const unsigned char *key,unsigned char *out,size_t n) {
+    unsigned char counter[64]={0},block[64];
+    uint64_t j=0;
+    for(size_t i=0;i<n;) {
+        put64(counter,j++);
+        threefish(key,counter,block);
+        size_t count=n-i<64?n-i:64;
+        memcpy(out+i,block,count); i+=count;
+    }
+    OPENSSL_cleanse(block,sizeof block);
+    return 1;
+}
+static int selftest(void) {
+    static const unsigned char expected[64]={
+      0xb1,0xa2,0xbb,0xc6,0xef,0x60,0x25,0xbc,0x40,0xeb,0x38,0x22,0x16,0x1f,0x36,0xe3,
+      0x75,0xd1,0xbb,0x0a,0xee,0x31,0x86,0xfb,0xd1,0x9e,0x47,0xc5,0xd4,0x79,0x94,0x7b,
+      0x7b,0xc2,0xf8,0x58,0x6e,0x35,0xf0,0xcf,0xf7,0xe7,0xf0,0x30,0x84,0xb0,0xb7,0xb1,
+      0xf1,0xab,0x39,0x61,0xa5,0x80,0xa3,0xe9,0x7e,0xb4,0x1e,0xa1,0x4a,0x6d,0x7b,0xbe};
+    unsigned char zero[64]={0},out[64];
+    threefish(zero,zero,out);
+    return CRYPTO_memcmp(out,expected,64)==0;
 }
 
 static int mac(const unsigned char *key,const unsigned char *data,size_t n,unsigned char *out) {
@@ -80,7 +129,7 @@ static int mac(const unsigned char *key,const unsigned char *data,size_t n,unsig
 static int crypt(int enc,const char *kp,const char *ip,const char *op) {
     size_t kn=0,inlen=0,n=0,total=0;
     unsigned char *mk=load(kp,&kn,64),*in=NULL,*buf=NULL,*k3=NULL;
-    unsigned char ek[32]={0},ak[64]={0},check[TAG]={0};
+    unsigned char ek[64]={0},ak[64]={0},seed[64]={0},check[TAG]={0};
     int ok=0;
     if(!mk || kn!=64) goto done;
     in=load(ip,&inlen,enc?LIMIT:HEADER+3u*LIMIT+TAG);
@@ -101,8 +150,12 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
         if(!buf) goto done;
     }
     const unsigned char *salt=(enc?buf:in)+8;
-    if(!derive(mk,salt,"ACKMP-3/512/v1/encryption",ek,sizeof ek) ||
-       !derive(mk,salt,"ACKMP-3/512/v1/authentication",ak,sizeof ak)) goto done;
+    /* Both derived secrets are required mathematically to obtain K3.
+       Keep the MAC key separate from the final encryption key. */
+    if(!derive(mk,salt,"ACKMP-3/512/v2/encryption-seed",seed,sizeof seed) ||
+       !derive(mk,salt,"ACKMP-3/512/v2/authentication",ak,sizeof ak)) goto done;
+    unsigned int eklen=0;
+    if(!HMAC(EVP_sha512(),ak,64,seed,sizeof seed,ek,&eklen) || eklen!=64) goto done;
     if(!enc && (!mac(ak,in,inlen-TAG,check) ||
                 CRYPTO_memcmp(check,in+inlen-TAG,TAG))) goto done;
     k3=malloc(n+1);
@@ -122,13 +175,16 @@ done:
     if(in) {OPENSSL_cleanse(in,inlen);free(in);}
     if(buf) {OPENSSL_cleanse(buf,total);free(buf);}
     if(k3) {OPENSSL_cleanse(k3,n);free(k3);}
-    OPENSSL_cleanse(ek,sizeof ek);OPENSSL_cleanse(ak,sizeof ak);
+    OPENSSL_cleanse(seed,sizeof seed);OPENSSL_cleanse(ek,sizeof ek);OPENSSL_cleanse(ak,sizeof ak);
     OPENSSL_cleanse(check,sizeof check);
     return ok;
 }
 
 int main(int argc,char **argv) {
     int ok=0;
+    if(argc==2 && !strcmp(argv[1],"selftest")) {
+        ok=selftest(); puts(ok?"Threefish-512 KAT PASS":"Threefish-512 KAT FAIL"); return ok?0:1;
+    }
     if(argc==3 && !strcmp(argv[1],"keygen")) {
         unsigned char key[64];
         ok=RAND_priv_bytes(key,sizeof key)==1 && save(argv[2],key,sizeof key);
@@ -136,7 +192,7 @@ int main(int argc,char **argv) {
     } else if(argc==5 && (!strcmp(argv[1],"encrypt") || !strcmp(argv[1],"decrypt"))) {
         ok=crypt(!strcmp(argv[1],"encrypt"),argv[2],argv[3],argv[4]);
     } else {
-        fprintf(stderr,"AdaCrypt ACKMP-3/512 experimental v0.1\n"
+        fprintf(stderr,"AdaCrypt ACKMP-3/512 experimental v0.2\n"
           "Usage: %s keygen KEY\n       %s encrypt KEY INPUT OUTPUT\n"
           "       %s decrypt KEY INPUT OUTPUT\n",argv[0],argv[0],argv[0]);
         return 1;
