@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
+<title id="title">AdaCrypt ACKMP-3/512 v2 — protocol overview</title>
+<desc id="desc">Sender and receiver use the same pre-shared master key locally. Only an authenticated encrypted ADC container is transferred.</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#93c5fd"/></marker></defs>
+<rect width="1200" height="760" rx="22" fill="#101827"/>
+<g font-family="Arial, Helvetica, sans-serif" text-anchor="middle" fill="#f1f5f9">
+<text x="600" y="52" font-size="32" font-weight="bold">AdaCrypt · ACKMP-3/512 v2</text>
+<text x="600" y="82" font-size="17" fill="#a5b4c8">High-level encryption and authentication overview</text>
+<rect x="36" y="110" width="464" height="535" rx="18" fill="#182438" stroke="#394a61"/>
+<rect x="700" y="110" width="464" height="535" rx="18" fill="#182438" stroke="#394a61"/>
+<text x="268" y="145" font-size="22" font-weight="bold">SENDER</text>
+<text x="932" y="145" font-size="22" font-weight="bold">RECEIVER</text>
+<g fill="#203654" stroke="#60a5fa">
+<rect x="62" y="166" width="412" height="68" rx="10"/><rect x="726" y="166" width="412" height="68" rx="10"/>
+</g>
+<g font-size="18" font-weight="bold"><text x="268" y="193">512-bit Master Key</text><text x="932" y="193">Same 512-bit Master Key</text></g>
+<g font-size="14" fill="#cbd5e1"><text x="268" y="215">Pre-shared secret · kept locally</text><text x="932" y="215">Pre-shared secret · kept locally</text></g>
+<g fill="#163c35" stroke="#5ee0ae"><rect x="62" y="264" width="412" height="76" rx="10"/><rect x="726" y="264" width="412" height="76" rx="10"/></g>
+<g font-size="18" font-weight="bold"><text x="268" y="292">Per-message key derivation</text><text x="932" y="292">Reconstruct working keys</text></g>
+<g font-size="14" fill="#cbd5e1"><text x="268" y="316">HKDF-SHA-512 · fresh random salt</text><text x="932" y="316">HKDF-SHA-512 · received salt</text></g>
+<g fill="#263951" stroke="#7ea7d7"><rect x="62" y="370" width="412" height="91" rx="10"/><rect x="726" y="370" width="412" height="91" rx="10"/></g>
+<g font-size="18" font-weight="bold"><text x="268" y="397">Encrypt and authenticate</text><text x="932" y="397">Verify and decrypt</text></g>
+<g font-size="14" fill="#cbd5e1"><text x="268" y="421">Threefish-512 · HMAC-SHA-512</text><text x="268" y="442">Plaintext becomes protected data</text><text x="932" y="421">HMAC-SHA-512 · Threefish-512</text><text x="932" y="442">Reject invalid authentication tags</text></g>
+<g fill="#133b31" stroke="#5ee0ae"><rect x="62" y="499" width="412" height="60" rx="10"/><rect x="726" y="499" width="412" height="60" rx="10"/></g>
+<g font-size="18" font-weight="bold"><text x="268" y="536">Encrypted .adc container</text><text x="932" y="536">Recovered plaintext</text></g>
+<g stroke="#93c5fd" stroke-width="2.5" fill="none" marker-end="url(#arrow)"><path d="M268 234V258"/><path d="M268 340V364"/><path d="M268 461V493"/><path d="M932 234V258"/><path d="M932 340V364"/><path d="M932 461V493"/><path d="M474 529H519"/><path d="M675 529H688V415H720"/></g>
+<rect x="525" y="478" width="150" height="102" rx="12" fill="#24354c" stroke="#93c5fd"/>
+<text x="600" y="503" font-size="14" font-weight="bold">TRANSFER</text><text x="600" y="530" font-size="16" font-family="monospace">.adc</text><text x="600" y="553" font-size="12" fill="#cbd5e1">No master key</text><text x="600" y="569" font-size="12" fill="#cbd5e1">is transmitted</text>
+<g font-size="14" fill="#a5b4c8"><text x="268" y="595">Sensitive buffers cleansed after use</text><text x="932" y="595">Sensitive buffers cleansed after use</text><text x="268" y="617">Memory protection: best effort</text><text x="932" y="617">Memory protection: best effort</text></g>
+<path d="M36 670H1164" stroke="#394a61"/>
+<text x="600" y="701" font-size="15" fill="#cbd5e1">Experimental protocol · independent security audit not yet performed</text>
+<text x="600" y="727" font-size="13" fill="#94a3b8">Adava Development Labs · Conceptual overview, not a cryptographic specification</text>
+</g></svg>
