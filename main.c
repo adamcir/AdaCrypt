@@ -5,6 +5,25 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
+/* Best effort: disable dumps and prevent swapping where limits allow. */
+static void protect_memory(void) {
+    struct rlimit lim={0,0};
+    if(setrlimit(RLIMIT_CORE,&lim)!=0)
+        fprintf(stderr,"Warning: cannot disable core dumps.\n");
+#ifdef __linux__
+    if(prctl(PR_SET_DUMPABLE,0,0,0,0)!=0)
+        fprintf(stderr,"Warning: cannot disable process dumps.\n");
+#endif
+    if(mlockall(MCL_CURRENT)!=0)
+        fprintf(stderr,"Warning: memory locking unavailable; swap protection is not guaranteed.\n");
+}
+
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/hmac.h>
@@ -14,6 +33,10 @@
 #define LIMIT (16u*1024u*1024u)
 #define HEADER 40u
 #define TAG 64u
+static void lock_buffer(void *p,size_t n) {
+    if(p && mlock(p,n)!=0)
+        fprintf(stderr,"Warning: sensitive buffer could not be locked.\n");
+}
 static const unsigned char magic[8]={'A','C','M','K','P','3',2,0};
 
 static unsigned char *load(const char *path, size_t *n, size_t max) {
@@ -21,12 +44,14 @@ static unsigned char *load(const char *path, size_t *n, size_t max) {
     unsigned char *p=NULL;
     long len;
     if (!f) return NULL;
+    if (setvbuf(f,NULL,_IONBF,0)!=0) { fclose(f); return NULL; }
     if (fseek(f,0,SEEK_END) || (len=ftell(f))<0 ||
         (unsigned long)len>max || fseek(f,0,SEEK_SET)) goto done;
     *n=(size_t)len;
     p=malloc(*n+1);
+    lock_buffer(p,*n+1);
     if (p && (fread(p,1,*n,f)!=*n || fgetc(f)!=EOF || ferror(f))) {
-        free(p); p=NULL;
+        OPENSSL_cleanse(p,*n+1); free(p); p=NULL;
     }
 done:
     fclose(f); return p;
@@ -37,6 +62,7 @@ static int save(const char *path,const unsigned char *p,size_t n) {
     if(fd<0) return 0;
     FILE *f=fdopen(fd,"wb");
     if(!f) {close(fd);unlink(path);return 0;}
+    if(setvbuf(f,NULL,_IONBF,0)!=0) { fclose(f); unlink(path); return 0; }
     int ok=fwrite(p,1,n,f)==n;
     if(fclose(f)) ok=0;
     if(!ok) unlink(path);
@@ -136,7 +162,8 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
     if(!in) goto done;
     if(enc) {
         n=inlen;total=HEADER+3*n+TAG;
-        buf=malloc(total);
+        buf=calloc(total,1);
+        lock_buffer(buf,total);
         if(!buf) goto done;
         memcpy(buf,magic,8);
         if(RAND_bytes(buf+8,32)!=1) goto done;
@@ -146,7 +173,8 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
         n=(inlen-HEADER-TAG)/3;
         total=n;
         if(n>LIMIT) goto done;
-        buf=malloc(n+1);
+        buf=calloc(n+1,1);
+        lock_buffer(buf,n+1);
         if(!buf) goto done;
     }
     const unsigned char *salt=(enc?buf:in)+8;
@@ -154,12 +182,16 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
        Keep the MAC key separate from the final encryption key. */
     if(!derive(mk,salt,"ACKMP-3/512/v2/encryption-seed",seed,sizeof seed) ||
        !derive(mk,salt,"ACKMP-3/512/v2/authentication",ak,sizeof ak)) goto done;
+    OPENSSL_cleanse(mk,kn+1); free(mk); mk=NULL;
     unsigned int eklen=0;
     if(!HMAC(EVP_sha512(),ak,64,seed,sizeof seed,ek,&eklen) || eklen!=64) goto done;
+    OPENSSL_cleanse(seed,sizeof seed);
     if(!enc && (!mac(ak,in,inlen-TAG,check) ||
                 CRYPTO_memcmp(check,in+inlen-TAG,TAG))) goto done;
-    k3=malloc(n+1);
+    k3=calloc(n+1,1);
+    lock_buffer(k3,n+1);
     if(!k3 || !stream(ek,k3,n)) goto done;
+    OPENSSL_cleanse(ek,sizeof ek);
     if(enc) {
         unsigned char *a=buf+HEADER,*b=a+n,*msg=b+n;
         if(n && (RAND_bytes(a,(int)n)!=1 || RAND_bytes(b,(int)n)!=1)) goto done;
@@ -169,18 +201,21 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
         const unsigned char *a=in+HEADER,*b=a+n,*msg=b+n;
         for(size_t i=0;i<n;i++) buf[i]=msg[i]^a[i]^b[i]^k3[i];
     }
+    OPENSSL_cleanse(k3,n+1); free(k3); k3=NULL;
+    OPENSSL_cleanse(ak,sizeof ak);
     ok=save(op,buf,total);
 done:
-    if(mk) {OPENSSL_cleanse(mk,kn);free(mk);}
-    if(in) {OPENSSL_cleanse(in,inlen);free(in);}
-    if(buf) {OPENSSL_cleanse(buf,total);free(buf);}
-    if(k3) {OPENSSL_cleanse(k3,n);free(k3);}
+    if(mk) {OPENSSL_cleanse(mk,kn+1);free(mk);}
+    if(in) {OPENSSL_cleanse(in,inlen+1);free(in);}
+    if(buf) {OPENSSL_cleanse(buf,enc?total:n+1);free(buf);}
+    if(k3) {OPENSSL_cleanse(k3,n+1);free(k3);}
     OPENSSL_cleanse(seed,sizeof seed);OPENSSL_cleanse(ek,sizeof ek);OPENSSL_cleanse(ak,sizeof ak);
     OPENSSL_cleanse(check,sizeof check);
     return ok;
 }
 
 int main(int argc,char **argv) {
+    protect_memory();
     int ok=0;
     if(argc==2 && !strcmp(argv[1],"selftest")) {
         ok=selftest(); puts(ok?"Threefish-512 KAT PASS":"Threefish-512 KAT FAIL"); return ok?0:1;
