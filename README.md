@@ -4,6 +4,14 @@ A special encrypter built on ACKMP-3/512 Adava Software system.
 
 Experimental cryptographic research software — Adava Development Labs.
 
+## How ACKMP-3/512 works
+
+![ACKMP-3/512 v2 encryption and authentication overview](docs/ackmp3-overview.svg)
+
+Both participants use the same pre-shared 512-bit Master Key locally. Fresh per-message working keys protect the contents with Threefish-512 and HMAC-SHA-512. Only the encrypted `.adc` container is transferred. The receiver verifies the authentication tag before recovering the plaintext. Sensitive memory buffers are cleansed on a best-effort basis.
+
+The diagram is a conceptual overview, not a security guarantee. Security must depend on secret keys, not on hiding the algorithm.
+
 ## Build (Linux, OpenSSL 3)
 
 ```sh
