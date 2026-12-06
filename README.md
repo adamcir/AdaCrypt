@@ -22,13 +22,13 @@ make test
 
 Both participants must securely obtain the same 64-byte master key beforehand. Never publish or transmit it in plaintext. Only the .adc container needs to be transmitted.
 
-## ACKMP-3/512 v1 format
+## ACKMP-3/512 v2 format
 
 All fields are binary, in order:
 
 | Field | Bytes |
 |---|---:|
-| Magic (ACMKP3, 0x01, 0x00) | 8 |
+| Magic (ACMKP3, 0x02, 0x00) | 8 |
 | Random salt | 32 |
 | Public K1 | L |
 | Public K2 | L |
@@ -37,10 +37,16 @@ All fields are binary, in order:
 
 L is the plaintext length, inferred from (file size - 104)/3. Limit: 16 MiB plaintext. Empty files supported.
 
-HKDF-SHA-512 uses the master key and salt with distinct ASCII info labels ACKMP-3/512/v1/encryption (32-byte output) and ACKMP-3/512/v1/authentication (64-byte output). K3 is the ChaCha20 keystream using the derived encryption key and zero 16-byte OpenSSL IV. Fresh random 32-byte salts are required for every encryption; the IV is fixed only because the derived key changes with the salt. MSG = plaintext XOR K1 XOR K2 XOR K3. HMAC authenticates all preceding bytes. The receiver verifies the tag before decrypting or creating output.
+HKDF-SHA-512 derives two 64-byte secrets using the master key and salt, with distinct ASCII info labels ACKMP-3/512/v2/encryption-seed and ACKMP-3/512/v2/authentication. The final Threefish key is HMAC-SHA-512(authentication secret, encryption seed). K3 is Threefish-512 in counter mode: 72 rounds, zero tweak, 64-byte blocks with a little-endian 64-bit counter starting at zero and remaining bytes zero. Fresh random 32-byte salts are required for every encryption. MSG = plaintext XOR K1 XOR K2 XOR K3. HMAC authenticates all preceding bytes. The receiver verifies the tag before creating output.
+
+Both derived secrets are inputs to the final encryption key, so merely skipping tag verification does not compensate for an incorrect authentication secret. Possession of the final encryption key itself still permits decryption. This construction is experimental and unaudited.
+
+Version 1 ciphertext is not supported by version 2; retain the old executable for migration. Master keys remain 64 bytes.
+
+Run `./adacrypt selftest` for the Threefish-512 zero-key/zero-block known-answer test.
 
 ## Security notice
 
-This is an experimental composition of established primitives, not an independently audited cipher. Public K1 and K2 cancel algebraically and add no confidentiality. Confidentiality depends on ChaCha20 and key derivation; a 512-bit master key does not imply 512-bit encryption security or perfect secrecy. No replay protection, forward secrecy or secure key storage is implemented. Files are processed in memory; memory cleansing is best effort. Outputs are created with restrictive permissions and never overwritten. Do not use for sensitive or production data.
+This is an experimental composition of established primitives, not an independently audited cipher. Public K1 and K2 cancel algebraically and add no confidentiality. Confidentiality depends on Threefish-512 and key derivation; a 512-bit master key does not establish 512-bit security or perfect secrecy. No replay protection, forward secrecy or secure key storage is implemented. Files are processed in memory; memory cleansing is best effort. Outputs are created with restrictive permissions and never overwritten. Do not use for sensitive or production data.
 
 Copyright (c) 2026 Adava Software.
