@@ -1,16 +1,8 @@
 # AdaCrypt
 
-An experimental encrypter based on ACMKP-3/512 (AdaCrypt Multi Key Protocol 3/512) by Adava Software.
+ACMKP-3/512 — AdaCrypt Multi Key Protocol 3/512.
 
-Experimental cryptographic research software — Adava Development Labs.
-
-## How ACMKP-3/512 works
-
-![ACMKP-3/512 v2 encryption and authentication overview](docs/ackmp3-overview.svg)
-
-Both participants use the same pre-shared 512-bit Master Key locally. Fresh per-message working keys protect the contents with Threefish-512 and HMAC-SHA-512. Only the encrypted `.adc` container is transferred. The receiver verifies the authentication tag before recovering the plaintext. Sensitive memory buffers are cleansed on a best-effort basis.
-
-The diagram is a conceptual overview, not a security guarantee. Security must depend on secret keys, not on hiding the algorithm.
+Experimental cryptographic research software by Adava Development Labs.
 
 ## Build (Linux, OpenSSL 3)
 
@@ -23,38 +15,41 @@ make test
 ## Usage
 
 ```sh
-./adacrypt keygen master.amk
-./adacrypt encrypt master.amk message.txt message.adc
-./adacrypt decrypt master.amk message.adc recovered.txt
+./adacrypt keygen Adam
+./adacrypt token init Adam ask0.img
+./adacrypt encrypt Adam message.txt message.adc
+./adacrypt decrypt Adam message.adc recovered.txt
 ```
 
-Both participants must securely obtain the same 64-byte master key beforehand. Never publish or transmit it in plaintext. Only the .adc container needs to be transmitted.
+Key generation creates a named profile in ~/.adacrypt/keys/NAME with independently generated 64-byte K1.lsk, K2.psk and K4.uk files. Directories must be private and owned by the current user. Existing profiles are not overwritten. Names may contain ASCII letters, digits, underscores and hyphens (1–64 characters).
 
-## ACMKP-3/512 v2 format
+Token initialization generates an independent K3 and creates a new 512-byte ASK-0 image protected by K4. Keep a secure backup of this image and all three local keys. Reinitializing a token generates a different K3 and cannot recover old ciphertext.
 
-All fields are binary, in order:
+Encrypt and decrypt prompt for the ASK-0 path, or accept it as the final command-line argument. A regular image file or readable raw partition is supported. Image creation deliberately does not write to existing block devices: a separately prepared dedicated partition can be provisioned by an administrator. Never overwrite a disk containing needed data. A normal flash drive remains clonable and is not a hardware security module.
+
+## How ACMKP-3/512 v3 works
+
+![ACMKP-3/512 v3 overview](docs/ackmp3-overview.svg)
+
+KMP-3 combines K1, K2 and the authenticated decrypted K3 (in that order, 192 bytes total) using HKDF-SHA-512 with a 32-byte zero salt, info ACMKP-3/512/KMP-3/v1/AMK and 64-byte output. The AMK is never saved as a file.
+
+ASK-0 uses AES-256-GCM; its 32-byte key is derived from K4 by HKDF-SHA-512 using a 32-byte zero salt and info ACMKP-3/512/ASK-0/v1. Record layout: 8-byte magic (ASK0, 1, 0, 0, 0), 12-byte random nonce, 64-byte encrypted K3, 16-byte tag, and 412 bytes of random padding. The first 20 bytes are authenticated as AAD. Padding is not used or authenticated.
+
+## ADC v3 format
 
 | Field | Bytes |
 |---|---:|
-| Magic (ACMKP3, 0x02, 0x00) | 8 |
+| Magic (ACMKP3, 3, 0) | 8 |
 | Random salt | 32 |
-| Public K1 | L |
-| Public K2 | L |
-| MSG | L |
+| Ciphertext | plaintext length |
 | HMAC-SHA-512 | 64 |
 
-L is the plaintext length, inferred from (file size - 104)/3. Limit: 16 MiB plaintext. Empty files supported.
+HKDF-SHA-512 derives two 64-byte values from AMK and the file salt, using info ACMKP-3/512/v3/encryption-seed and ACMKP-3/512/v3/authentication. The Threefish-512 key is HMAC-SHA-512(authentication secret, encryption seed). Counter mode uses zero tweak and a 64-byte input block containing a little-endian 64-bit counter starting at zero, with remaining bytes zero. Ciphertext is plaintext XOR the resulting stream. HMAC covers the header, salt and ciphertext. The tag is verified before output is created. Overhead is 104 bytes. The plaintext limit is 16 MiB.
 
-HKDF-SHA-512 derives two 64-byte secrets using the master key and salt, with distinct ASCII info labels ACKMP-3/512/v2/encryption-seed and ACKMP-3/512/v2/authentication. These legacy HKDF labels are intentionally retained for compatibility with existing v2 ciphertext after the protocol rename. The final Threefish key is HMAC-SHA-512(authentication secret, encryption seed). K3 is Threefish-512 in counter mode: 72 rounds, zero tweak, 64-byte blocks with a little-endian 64-bit counter starting at zero and remaining bytes zero. Fresh random 32-byte salts are required for every encryption. MSG = plaintext XOR K1 XOR K2 XOR K3. HMAC authenticates all preceding bytes. The receiver verifies the tag before creating output.
-
-Both derived secrets are inputs to the final encryption key, so merely skipping tag verification does not compensate for an incorrect authentication secret. Possession of the final encryption key itself still permits decryption. This construction is experimental and unaudited.
-
-Version 1 ciphertext is not supported by version 2; retain the old executable for migration. Master keys remain 64 bytes.
-
-Run `./adacrypt selftest` for the Threefish-512 zero-key/zero-block known-answer test.
+Version 3 is incompatible with v1/v2 ciphertext. Keep the corresponding old executable and keys to migrate old data. The old public XOR masks have been removed.
 
 ## Security notice
 
-This is an experimental composition of established primitives, not an independently audited cipher. Public K1 and K2 cancel algebraically and add no confidentiality. Confidentiality depends on Threefish-512 and key derivation; a 512-bit master key does not establish 512-bit security or perfect secrecy. No replay protection, forward secrecy or secure key storage is implemented. Files are processed in memory; memory cleansing is best effort. Outputs are created with restrictive permissions and never overwritten. Do not use for sensitive or production data.
+Experimental, unaudited construction; not intended for sensitive or production data. The three key inputs do not imply 1536-bit security. K4 protection uses AES-256-GCM. Local keys on one computer are not independent security boundaries; theft of the computer and flash image can compromise all secrets. An attacker controlling the running computer can capture secrets or plaintext. Memory cleansing and locking are best effort. No remote key rotation, TPM protection, or hardware token firmware is implemented. Outputs are never overwritten.
 
 Copyright (c) 2026 Adava Software.
