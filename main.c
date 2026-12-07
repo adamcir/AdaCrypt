@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <limits.h>
+#include <ctype.h>
+#include <errno.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #ifdef __linux__
@@ -37,7 +41,7 @@ static void lock_buffer(void *p,size_t n) {
     if(p && mlock(p,n)!=0)
         fprintf(stderr,"Warning: sensitive buffer could not be locked.\n");
 }
-static const unsigned char magic[8]={'A','C','M','K','P','3',2,0};
+static const unsigned char magic[8]={'A','C','M','K','P','3',3,0};
 
 static unsigned char *load(const char *path, size_t *n, size_t max) {
     FILE *f=fopen(path,"rb");
@@ -70,13 +74,13 @@ static int save(const char *path,const unsigned char *p,size_t n) {
 }
 
 static int derive(const unsigned char *mk,const unsigned char *salt,
-                  const char *label,unsigned char *out,size_t n) {
+                  const char *label,unsigned char *out,size_t n,size_t mklen) {
     EVP_PKEY_CTX *c=EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF,NULL);
     size_t len=n;
     int ok=c && EVP_PKEY_derive_init(c)>0 &&
         EVP_PKEY_CTX_set_hkdf_md(c,EVP_sha512())>0 &&
         EVP_PKEY_CTX_set1_hkdf_salt(c,salt,32)>0 &&
-        EVP_PKEY_CTX_set1_hkdf_key(c,mk,64)>0 &&
+        EVP_PKEY_CTX_set1_hkdf_key(c,mk,(int)mklen)>0 &&
         EVP_PKEY_CTX_add1_hkdf_info(c,(const unsigned char*)label,(int)strlen(label))>0 &&
         EVP_PKEY_derive(c,out,&len)>0 && len==n;
     EVP_PKEY_CTX_free(c);return ok;
@@ -152,25 +156,136 @@ static int mac(const unsigned char *key,const unsigned char *data,size_t n,unsig
     return HMAC(EVP_sha512(),key,64,data,n,out,&len)!=NULL && len==TAG;
 }
 
-static int crypt(int enc,const char *kp,const char *ip,const char *op) {
-    size_t kn=0,inlen=0,n=0,total=0;
-    unsigned char *mk=load(kp,&kn,64),*in=NULL,*buf=NULL,*k3=NULL;
+
+/* ASK-0 is a raw 512-byte authenticated record, not a filesystem.
+ * For safety, raw device initialization is restricted to an unmounted
+ * removable USB partition prepared by the user. Image files are also supported. */
+static int name_ok(const char *s) {
+    size_t n=strlen(s);
+    if(!n || n>64) return 0;
+    for(size_t i=0;i<n;i++) if(!((s[i]>='a'&&s[i]<='z') ||
+       (s[i]>='A'&&s[i]<='Z') || (s[i]>='0'&&s[i]<='9') || s[i]=='_' || s[i]=='-')) return 0;
+    return 1;
+}
+static int private_dir(const char *p,int create) {
+    struct stat st;
+    if(create && mkdir(p,0700)<0 && errno!=EEXIST) return 0;
+    return lstat(p,&st)==0 && S_ISDIR(st.st_mode) && st.st_uid==getuid() && !(st.st_mode&077);
+}
+static int profile(char *out,size_t cap,const char *name,int create) {
+    const char *home=getenv("HOME");
+    char base[PATH_MAX],keys[PATH_MAX];
+    if(!home || home[0]!='/' || !name_ok(name)) return 0;
+    int a=snprintf(base,sizeof base,"%s/.adacrypt",home);
+    int b=snprintf(keys,sizeof keys,"%s/keys",base);
+    int c=snprintf(out,cap,"%s/%s",keys,name);
+    if(a<0 || (size_t)a>=sizeof base || b<0 || (size_t)b>=sizeof keys || c<0 || (size_t)c>=cap) return 0;
+    if(!private_dir(base,create) || !private_dir(keys,create)) return 0;
+    if(create && mkdir(out,0700)!=0) return 0;
+    return private_dir(out,0);
+}
+static const char *local_names[3]={"K1.lsk","K2.psk","K4.uk"};
+static int keypath(char *p,size_t n,const char *dir,unsigned i) {
+    int z=snprintf(p,n,"%s/%s",dir,local_names[i]);
+    return z>=0 && (size_t)z<n;
+}
+static int local_key(const char *dir,unsigned i,unsigned char out[64]) {
+    char p[PATH_MAX]; struct stat st;
+    if(!keypath(p,sizeof p,dir,i)) return 0;
+    int fd=open(p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0) return 0;
+    int ok=fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_uid==getuid() &&
+        !(st.st_mode&077) && st.st_size==64 && read(fd,out,64)==64;
+    close(fd); return ok;
+}
+static int keygen(const char *name) {
+    char dir[PATH_MAX],p[PATH_MAX]; unsigned char key[64]; unsigned i=0;
+    if(!profile(dir,sizeof dir,name,1)) return 0;
+    for(;i<3;i++) {
+        if(!keypath(p,sizeof p,dir,i) || RAND_priv_bytes(key,64)!=1 || !save(p,key,64)) break;
+    }
+    OPENSSL_cleanse(key,sizeof key);
+    if(i==3) return 1;
+    while(i) { if(keypath(p,sizeof p,dir,--i)) unlink(p); }
+    rmdir(dir); return 0;
+}
+static const unsigned char token_magic[8]={'A','S','K','0',1,0,0,0};
+/* AES-256-GCM protects K3 at rest, independently of the Threefish ADC cipher.
+ * Record: magic 8, nonce 12, encrypted K3 64, tag 16, random padding 412.
+ * K4 is 64 bytes; HKDF derives the 32-byte AES key. */
+static int token_codec(int enc,const unsigned char uk[64],unsigned char rec[512],unsigned char k3[64]) {
+    unsigned char key[32],salt[32]={0};
+    EVP_CIPHER_CTX *c=EVP_CIPHER_CTX_new();
+    unsigned char tail[16];
+    int z=0,w=0,ok=0;
+    if(!c || !derive(uk,salt,"ACMKP-3/512/ASK-0/v1",key,32,64)) goto done;
+    if(enc) {
+        if(RAND_bytes(rec,512)!=1) goto done;
+        memcpy(rec,token_magic,8);
+        if(EVP_EncryptInit_ex(c,EVP_aes_256_gcm(),NULL,key,rec+8)!=1 ||
+           EVP_EncryptUpdate(c,NULL,&z,rec,20)!=1 ||
+           EVP_EncryptUpdate(c,rec+20,&z,k3,64)!=1 || z!=64 ||
+           EVP_EncryptFinal_ex(c,tail,&w)!=1 || w!=0 ||
+           EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_GET_TAG,16,rec+84)!=1) goto done;
+    } else {
+        if(memcmp(rec,token_magic,8) ||
+           EVP_DecryptInit_ex(c,EVP_aes_256_gcm(),NULL,key,rec+8)!=1 ||
+           EVP_DecryptUpdate(c,NULL,&z,rec,20)!=1 ||
+           EVP_DecryptUpdate(c,k3,&z,rec+20,64)!=1 || z!=64 ||
+           EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_GCM_SET_TAG,16,rec+84)!=1 ||
+           EVP_DecryptFinal_ex(c,tail,&w)!=1 || w!=0) goto done;
+    }
+    ok=1;
+done:
+    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key,sizeof key);
+    if(!ok && !enc) OPENSSL_cleanse(k3,64);
+    return ok;
+}
+static int read_token(const char *path,unsigned char rec[512]) {
+    struct stat st;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0) return 0;
+    int ok=fstat(fd,&st)==0 && (S_ISBLK(st.st_mode)||S_ISREG(st.st_mode)) &&
+           read(fd,rec,512)==512;
+    close(fd); return ok;
+}
+/* Do not overwrite any existing regular file or arbitrary block device.
+ * The raw record can be written to a dedicated USB partition by an administrator. */
+static int token_init(const char *name,const char *path) {
+    char dir[PATH_MAX]; unsigned char uk[64]={0},k3[64]={0},rec[512];
+    int ok=profile(dir,sizeof dir,name,0) && local_key(dir,2,uk) &&
+        RAND_priv_bytes(k3,64)==1 && token_codec(1,uk,rec,k3) && save(path,rec,sizeof rec);
+    OPENSSL_cleanse(uk,sizeof uk); OPENSSL_cleanse(k3,sizeof k3);
+    OPENSSL_cleanse(rec,sizeof rec); return ok;
+}
+static int assemble(const char *name,const char *path,unsigned char mk[64]) {
+    char dir[PATH_MAX]; unsigned char secrets[192]={0},uk[64]={0},rec[512],salt[32]={0};
+    int ok=profile(dir,sizeof dir,name,0) && local_key(dir,0,secrets) &&
+        local_key(dir,1,secrets+64) && local_key(dir,2,uk) &&
+        read_token(path,rec) && token_codec(0,uk,rec,secrets+128) &&
+        derive(secrets,salt,"ACMKP-3/512/KMP-3/v1/AMK",mk,64,192);
+    OPENSSL_cleanse(secrets,sizeof secrets); OPENSSL_cleanse(uk,sizeof uk);
+    OPENSSL_cleanse(rec,sizeof rec); return ok;
+}
+
+static int crypt(int enc,const char *name,const char *token,const char *ip,const char *op) {
+    size_t inlen=0,n=0,total=0;
+    unsigned char mk[64]={0},*in=NULL,*buf=NULL,*k3=NULL;
     unsigned char ek[64]={0},ak[64]={0},seed[64]={0},check[TAG]={0};
     int ok=0;
-    if(!mk || kn!=64) goto done;
-    in=load(ip,&inlen,enc?LIMIT:HEADER+3u*LIMIT+TAG);
+    if(!assemble(name,token,mk)) goto done;
+    in=load(ip,&inlen,enc?LIMIT:HEADER+LIMIT+TAG);
     if(!in) goto done;
     if(enc) {
-        n=inlen;total=HEADER+3*n+TAG;
+        n=inlen;total=HEADER+n+TAG;
         buf=calloc(total,1);
         lock_buffer(buf,total);
         if(!buf) goto done;
         memcpy(buf,magic,8);
         if(RAND_bytes(buf+8,32)!=1) goto done;
     } else {
-        if(inlen<HEADER+TAG || memcmp(in,magic,8) ||
-            (inlen-HEADER-TAG)%3) goto done;
-        n=(inlen-HEADER-TAG)/3;
+        if(inlen<HEADER+TAG || memcmp(in,magic,8)) goto done;
+        n=inlen-HEADER-TAG;
         total=n;
         if(n>LIMIT) goto done;
         buf=calloc(n+1,1);
@@ -180,10 +295,9 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
     const unsigned char *salt=(enc?buf:in)+8;
     /* Both derived secrets are required mathematically to obtain K3.
        Keep the MAC key separate from the final encryption key. */
-    /* Legacy HKDF labels retained for v2 ciphertext compatibility. */
-    if(!derive(mk,salt,"ACKMP-3/512/v2/encryption-seed",seed,sizeof seed) ||
-       !derive(mk,salt,"ACKMP-3/512/v2/authentication",ak,sizeof ak)) goto done;
-    OPENSSL_cleanse(mk,kn+1); free(mk); mk=NULL;
+    if(!derive(mk,salt,"ACMKP-3/512/v3/encryption-seed",seed,sizeof seed,64) ||
+       !derive(mk,salt,"ACMKP-3/512/v3/authentication",ak,sizeof ak,64)) goto done;
+    OPENSSL_cleanse(mk,sizeof mk);
     unsigned int eklen=0;
     if(!HMAC(EVP_sha512(),ak,64,seed,sizeof seed,ek,&eklen) || eklen!=64) goto done;
     OPENSSL_cleanse(seed,sizeof seed);
@@ -194,19 +308,18 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
     if(!k3 || !stream(ek,k3,n)) goto done;
     OPENSSL_cleanse(ek,sizeof ek);
     if(enc) {
-        unsigned char *a=buf+HEADER,*b=a+n,*msg=b+n;
-        if(n && (RAND_bytes(a,(int)n)!=1 || RAND_bytes(b,(int)n)!=1)) goto done;
-        for(size_t i=0;i<n;i++) msg[i]=in[i]^a[i]^b[i]^k3[i];
+        unsigned char *msg=buf+HEADER;
+        for(size_t i=0;i<n;i++) msg[i]=in[i]^k3[i];
         if(!mac(ak,buf,total-TAG,buf+total-TAG)) goto done;
     } else {
-        const unsigned char *a=in+HEADER,*b=a+n,*msg=b+n;
-        for(size_t i=0;i<n;i++) buf[i]=msg[i]^a[i]^b[i]^k3[i];
+        const unsigned char *msg=in+HEADER;
+        for(size_t i=0;i<n;i++) buf[i]=msg[i]^k3[i];
     }
     OPENSSL_cleanse(k3,n+1); free(k3); k3=NULL;
     OPENSSL_cleanse(ak,sizeof ak);
     ok=save(op,buf,total);
 done:
-    if(mk) {OPENSSL_cleanse(mk,kn+1);free(mk);}
+    OPENSSL_cleanse(mk,sizeof mk);
     if(in) {OPENSSL_cleanse(in,inlen+1);free(in);}
     if(buf) {OPENSSL_cleanse(buf,enc?total:n+1);free(buf);}
     if(k3) {OPENSSL_cleanse(k3,n+1);free(k3);}
@@ -216,23 +329,33 @@ done:
 }
 
 int main(int argc,char **argv) {
-    protect_memory();
+    protect_memory(); umask(077);
     int ok=0;
+    char path[PATH_MAX];
     if(argc==2 && !strcmp(argv[1],"selftest")) {
         ok=selftest(); puts(ok?"Threefish-512 KAT PASS":"Threefish-512 KAT FAIL"); return ok?0:1;
     }
     if(argc==3 && !strcmp(argv[1],"keygen")) {
-        unsigned char key[64];
-        ok=RAND_priv_bytes(key,sizeof key)==1 && save(argv[2],key,sizeof key);
-        OPENSSL_cleanse(key,sizeof key);
-    } else if(argc==5 && (!strcmp(argv[1],"encrypt") || !strcmp(argv[1],"decrypt"))) {
-        ok=crypt(!strcmp(argv[1],"encrypt"),argv[2],argv[3],argv[4]);
+        ok=keygen(argv[2]);
+        if(ok) puts("Local K1, K2, K4 generated. Next: token init NAME IMAGE");
+    } else if(argc==5 && !strcmp(argv[1],"token") && !strcmp(argv[2],"init")) {
+        ok=token_init(argv[3],argv[4]);
+    } else if((argc==5 || argc==6) && (!strcmp(argv[1],"encrypt") || !strcmp(argv[1],"decrypt"))) {
+        const char *token=argc==6?argv[5]:path;
+        if(argc==5) {
+            fprintf(stderr,"K3 storage (ASK-0 image or raw partition): ");
+            if(!fgets(path,sizeof path,stdin) || !strchr(path,'\n')) return 1;
+            path[strcspn(path,"\r\n")]=0;
+            if(!*path) return 1;
+        }
+        ok=crypt(!strcmp(argv[1],"encrypt"),argv[2],token,argv[3],argv[4]);
     } else {
-        fprintf(stderr,"AdaCrypt ACMKP-3/512 experimental v0.2\n"
-          "Usage: %s keygen KEY\n       %s encrypt KEY INPUT OUTPUT\n"
-          "       %s decrypt KEY INPUT OUTPUT\n",argv[0],argv[0],argv[0]);
+        fprintf(stderr,"AdaCrypt ACMKP-3/512 experimental v0.3\n"
+          "Usage: %s keygen NAME\n       %s token init NAME IMAGE\n"
+          "       %s encrypt NAME INPUT OUTPUT [TOKEN]\n       %s decrypt NAME INPUT OUTPUT [TOKEN]\n",
+          argv[0],argv[0],argv[0],argv[0]);
         return 1;
     }
-    if(!ok) fprintf(stderr,"Operation failed (invalid input/key/tag or output exists).\n");
+    if(!ok) fprintf(stderr,"Operation failed (invalid profile/token/input/tag or output exists).\n");
     return ok?0:1;
 }
