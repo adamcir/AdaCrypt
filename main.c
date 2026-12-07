@@ -180,6 +180,7 @@ static int crypt(int enc,const char *kp,const char *ip,const char *op) {
     const unsigned char *salt=(enc?buf:in)+8;
     /* Both derived secrets are required mathematically to obtain K3.
        Keep the MAC key separate from the final encryption key. */
+    /* Legacy HKDF labels retained for v2 ciphertext compatibility. */
     if(!derive(mk,salt,"ACKMP-3/512/v2/encryption-seed",seed,sizeof seed) ||
        !derive(mk,salt,"ACKMP-3/512/v2/authentication",ak,sizeof ak)) goto done;
     OPENSSL_cleanse(mk,kn+1); free(mk); mk=NULL;
@@ -227,7 +228,7 @@ int main(int argc,char **argv) {
     } else if(argc==5 && (!strcmp(argv[1],"encrypt") || !strcmp(argv[1],"decrypt"))) {
         ok=crypt(!strcmp(argv[1],"encrypt"),argv[2],argv[3],argv[4]);
     } else {
-        fprintf(stderr,"AdaCrypt ACKMP-3/512 experimental v0.2\n"
+        fprintf(stderr,"AdaCrypt ACMKP-3/512 experimental v0.2\n"
           "Usage: %s keygen KEY\n       %s encrypt KEY INPUT OUTPUT\n"
           "       %s decrypt KEY INPUT OUTPUT\n",argv[0],argv[0],argv[0]);
         return 1;
