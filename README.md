@@ -27,6 +27,10 @@ Token initialization generates an independent K3 and creates a new 512-byte ASK-
 
 Encrypt and decrypt prompt for the ASK-0 path, or accept it as the final command-line argument. A regular image file or readable raw partition is supported. On Linux, use `sudo ./adacrypt token install Adam /dev/sdb1` to generate and install a new ASK-0 record directly in memory without a temporary image file. Replace the example device with your actual dedicated USB partition, identified using `lsblk -o NAME,SIZE,MODEL,TRAN,FSTYPE,MOUNTPOINTS`. Unmount the partition first. The command requires an interactive exact-path confirmation, a USB-backed partition with 512-byte logical sectors, and exclusive device access. It refuses to overwrite an existing ASK-0 header and verifies the write. This operation overwrites the first sector and can destroy filesystem access; never use a partition containing needed data. The command uses the invoking sudo user's home directory for the profile. For subsequent non-root use, the user needs read permission on the partition. A normal flash drive remains clonable and is not a hardware security module.
 
+## Delete local keys
+
+Run `./adacrypt keydelete Adam` and type the exact profile name to confirm. This removes only K1.lsk, K2.psk and K4.uk from the selected local profile. It does not erase the USB token, encrypted files or backups. Loss of these keys may make existing ciphertext permanently inaccessible. Ordinary file deletion does not guarantee physical erasure on SSDs, flash storage or journaling filesystems.
+
 ## How ACMKP-3/512 v3 works
 
 ![ACMKP-3/512 v3 overview](docs/ackmp3-overview.svg)
