@@ -1,3 +1,4 @@
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,10 @@
 #include <sys/resource.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/sysmacros.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <pwd.h>
 #endif
 
 /* Best effort: disable dumps and prevent swapping where limits allow. */
@@ -258,6 +263,95 @@ static int token_init(const char *name,const char *path) {
     OPENSSL_cleanse(uk,sizeof uk); OPENSSL_cleanse(k3,sizeof k3);
     OPENSSL_cleanse(rec,sizeof rec); return ok;
 }
+
+#ifdef __linux__
+/* Only a USB-backed partition, never an entire disk. O_EXCL rejects
+ * mounted/in-use block devices. No temporary file is created. */
+static int token_install(const char *name,const char *path) {
+    unsigned char rec[512]={0},verify[512]={0},uk[64]={0},k3[64]={0};
+    char dir[PATH_MAX],sys[PATH_MAX],resolved[PATH_MAX],answer[PATH_MAX];
+    struct stat st,opened;
+    int fd=-1,ok=0,sector=0;
+    const char *sudo_uid=getenv("SUDO_UID");
+    char *end=NULL;
+    if(getuid()!=0 || !sudo_uid || !*sudo_uid || !name_ok(name)) {
+        fprintf(stderr,"Run token install using sudo from your normal account.\n"); goto done;
+    }
+    errno=0;
+    unsigned long id=strtoul(sudo_uid,&end,10);
+    if(errno || *end || !id || (unsigned long)(uid_t)id!=id) goto done;
+    struct passwd *pw=getpwuid((uid_t)id);
+    if(!pw || !pw->pw_dir || pw->pw_dir[0]!='/') goto done;
+    /* Read profile as the invoking user, not as root. */
+    if(seteuid((uid_t)id)!=0) goto done;
+    int z=snprintf(dir,sizeof dir,"%s/.adacrypt/keys/%s",pw->pw_dir,name);
+    int valid=0;
+    if(z>=0 && (size_t)z<sizeof dir && lstat(dir,&st)==0 &&
+       S_ISDIR(st.st_mode) && st.st_uid==(uid_t)id && !(st.st_mode&077)) {
+        char kp[PATH_MAX];
+        if(keypath(kp,sizeof kp,dir,2)) {
+            int kfd=open(kp,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+            if(kfd>=0) {
+                valid=fstat(kfd,&st)==0 && S_ISREG(st.st_mode) &&
+                      st.st_uid==(uid_t)id && !(st.st_mode&077) &&
+                      st.st_size==64 && read(kfd,uk,64)==64;
+                close(kfd);
+            }
+        }
+    }
+    if(seteuid(0)!=0 || !valid) goto done;
+    if(strncmp(path,"/dev/",5) || lstat(path,&st)!=0 || !S_ISBLK(st.st_mode)) goto done;
+    z=snprintf(sys,sizeof sys,"/sys/dev/block/%u:%u",major(st.st_rdev),minor(st.st_rdev));
+    if(z<0 || (size_t)z>=sizeof sys || !realpath(sys,resolved)) goto done;
+    /* USB transport is represented by a usbN ancestor in Linux sysfs. */
+    int usb=0;
+    for(const char *p=resolved;(p=strstr(p,"/usb"))!=NULL;p+=4) {
+        const char *q=p+4;
+        if(*q<'0'||*q>'9') continue;
+        while(*q>='0'&&*q<='9') q++;
+        if(*q=='/') {usb=1;break;}
+    }
+    z=snprintf(sys,sizeof sys,"%s/partition",resolved);
+    if(!usb || z<0 || (size_t)z>=sizeof sys || access(sys,F_OK)!=0) {
+        fprintf(stderr,"Refusing: target must be a USB partition, not a whole disk.\n"); goto done;
+    }
+    fprintf(stderr,"WARNING: %s will have its first sector overwritten. Existing data may become inaccessible.\n"
+                   "Type the exact device path to confirm: ",path);
+    if(!isatty(STDIN_FILENO) || !fgets(answer,sizeof answer,stdin) ||
+       !strchr(answer,'\n')) goto done;
+    answer[strcspn(answer,"\r\n")]=0;
+    if(strcmp(answer,path)) goto done;
+    fd=open(path,O_RDWR|O_EXCL|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0) {perror("Cannot exclusively open USB partition");goto done;}
+    if(fstat(fd,&opened)!=0 || !S_ISBLK(opened.st_mode) || opened.st_rdev!=st.st_rdev ||
+       ioctl(fd,BLKSSZGET,&sector)!=0 || sector!=512) {
+        fprintf(stderr,"Refusing: device changed or logical sector is not 512 bytes.\n");goto done;
+    }
+    if(pread(fd,verify,512,0)!=512) goto done;
+    if(!memcmp(verify,token_magic,8)) {
+        fprintf(stderr,"Refusing to overwrite an existing ASK-0 token.\n");goto done;
+    }
+    if(RAND_priv_bytes(k3,64)!=1 || !token_codec(1,uk,rec,k3)) goto done;
+    if(pwrite(fd,rec,512,0)!=512 || fsync(fd)!=0 ||
+       pread(fd,verify,512,0)!=512 || CRYPTO_memcmp(rec,verify,512)) {
+        fprintf(stderr,"Write/verification failed; partition may have been modified.\n");goto done;
+    }
+    ok=1;
+done:
+    if(fd>=0) close(fd);
+    OPENSSL_cleanse(rec,sizeof rec); OPENSSL_cleanse(verify,sizeof verify);
+    OPENSSL_cleanse(uk,sizeof uk); OPENSSL_cleanse(k3,sizeof k3);
+    if(ok) puts("ASK-0 installed and verified. No temporary image file created.");
+    return ok;
+}
+#else
+static int token_install(const char *name,const char *path) {
+    (void)name;(void)path;
+    fprintf(stderr,"Raw USB installation is supported only on Linux.\n");
+    return 0;
+}
+#endif
+
 static int assemble(const char *name,const char *path,unsigned char mk[64]) {
     char dir[PATH_MAX]; unsigned char secrets[192]={0},uk[64]={0},rec[512],salt[32]={0};
     int ok=profile(dir,sizeof dir,name,0) && local_key(dir,0,secrets) &&
@@ -340,6 +434,8 @@ int main(int argc,char **argv) {
         if(ok) puts("Local K1, K2, K4 generated. Next: token init NAME IMAGE");
     } else if(argc==5 && !strcmp(argv[1],"token") && !strcmp(argv[2],"init")) {
         ok=token_init(argv[3],argv[4]);
+    } else if(argc==5 && !strcmp(argv[1],"token") && !strcmp(argv[2],"install")) {
+        ok=token_install(argv[3],argv[4]);
     } else if((argc==5 || argc==6) && (!strcmp(argv[1],"encrypt") || !strcmp(argv[1],"decrypt"))) {
         const char *token=argc==6?argv[5]:path;
         if(argc==5) {
@@ -352,8 +448,9 @@ int main(int argc,char **argv) {
     } else {
         fprintf(stderr,"AdaCrypt ACMKP-3/512 experimental v0.3\n"
           "Usage: %s keygen NAME\n       %s token init NAME IMAGE\n"
+          "       sudo %s token install NAME /dev/sdX1\n"
           "       %s encrypt NAME INPUT OUTPUT [TOKEN]\n       %s decrypt NAME INPUT OUTPUT [TOKEN]\n",
-          argv[0],argv[0],argv[0],argv[0]);
+          argv[0],argv[0],argv[0],argv[0],argv[0]);
         return 1;
     }
     if(!ok) fprintf(stderr,"Operation failed (invalid profile/token/input/tag or output exists).\n");
