@@ -214,6 +214,48 @@ static int keygen(const char *name) {
     while(i) { if(keypath(p,sizeof p,dir,--i)) unlink(p); }
     rmdir(dir); return 0;
 }
+
+/* Delete only the three known local key files, never recursively delete. */
+static int keydelete(const char *name) {
+    char dir[PATH_MAX],answer[128];
+    struct stat st;
+    int fd=-1,ok=0;
+    if(!profile(dir,sizeof dir,name,0)) return 0;
+    fd=open(dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0) return 0;
+    if(fstat(fd,&st)!=0 || st.st_uid!=getuid() || (st.st_mode&077)) goto done;
+    for(unsigned i=0;i<3;i++) {
+        if(fstatat(fd,local_names[i],&st,AT_SYMLINK_NOFOLLOW)!=0) {
+            if(errno==ENOENT) continue;
+            goto done;
+        }
+        if(!S_ISREG(st.st_mode) || st.st_uid!=getuid()) goto done;
+    }
+    fprintf(stderr,"WARNING: deleting profile '%s' (K1, K2, K4) may permanently prevent decryption.\n"
+                   "The USB token and ciphertext files will not be modified.\n"
+                   "Type the exact profile name to confirm: ",name);
+    if(!isatty(STDIN_FILENO) || !fgets(answer,sizeof answer,stdin) ||
+       !strchr(answer,'\n')) goto done;
+    answer[strcspn(answer,"\r\n")]=0;
+    if(strcmp(answer,name)) goto done;
+    ok=1;
+    for(unsigned i=0;i<3;i++) {
+        if(unlinkat(fd,local_names[i],0)!=0 && errno!=ENOENT) {
+            perror(local_names[i]);ok=0;
+        }
+    }
+    if(fsync(fd)!=0) {perror("Profile sync");ok=0;}
+    if(ok && rmdir(dir)!=0) {
+        if(errno==ENOTEMPTY || errno==EEXIST)
+            fprintf(stderr,"Profile directory retained because it contains other files.\n");
+        else {perror("Profile directory");ok=0;}
+    }
+    if(ok) puts("Local keys deleted. Secure physical erasure is not guaranteed.");
+done:
+    close(fd);
+    return ok;
+}
+
 static const unsigned char token_magic[8]={'A','S','K','0',1,0,0,0};
 /* AES-256-GCM protects K3 at rest, independently of the Threefish ADC cipher.
  * Record: magic 8, nonce 12, encrypted K3 64, tag 16, random padding 412.
@@ -432,6 +474,8 @@ int main(int argc,char **argv) {
     if(argc==3 && !strcmp(argv[1],"keygen")) {
         ok=keygen(argv[2]);
         if(ok) puts("Local K1, K2, K4 generated. Next: token init NAME IMAGE");
+    } else if(argc==3 && !strcmp(argv[1],"keydelete")) {
+        ok=keydelete(argv[2]);
     } else if(argc==5 && !strcmp(argv[1],"token") && !strcmp(argv[2],"init")) {
         ok=token_init(argv[3],argv[4]);
     } else if(argc==5 && !strcmp(argv[1],"token") && !strcmp(argv[2],"install")) {
@@ -447,10 +491,10 @@ int main(int argc,char **argv) {
         ok=crypt(!strcmp(argv[1],"encrypt"),argv[2],token,argv[3],argv[4]);
     } else {
         fprintf(stderr,"AdaCrypt ACMKP-3/512 experimental v0.3\n"
-          "Usage: %s keygen NAME\n       %s token init NAME IMAGE\n"
+          "Usage: %s keygen NAME\n       %s keydelete NAME\n       %s token init NAME IMAGE\n"
           "       sudo %s token install NAME /dev/sdX1\n"
           "       %s encrypt NAME INPUT OUTPUT [TOKEN]\n       %s decrypt NAME INPUT OUTPUT [TOKEN]\n",
-          argv[0],argv[0],argv[0],argv[0],argv[0]);
+          argv[0],argv[0],argv[0],argv[0],argv[0],argv[0]);
         return 1;
     }
     if(!ok) fprintf(stderr,"Operation failed (invalid profile/token/input/tag or output exists).\n");
