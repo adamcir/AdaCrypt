@@ -1,12 +1,12 @@
 # AdaCrypt
 
-A special encrypter built on ACKMP-3/512 Adava Software system.
+An experimental encrypter based on ACMKP-3/512 (AdaCrypt Multi Key Protocol 3/512) by Adava Software.
 
 Experimental cryptographic research software — Adava Development Labs.
 
-## How ACKMP-3/512 works
+## How ACMKP-3/512 works
 
-![ACKMP-3/512 v2 encryption and authentication overview](docs/ackmp3-overview.svg)
+![ACMKP-3/512 v2 encryption and authentication overview](docs/ackmp3-overview.svg)
 
 Both participants use the same pre-shared 512-bit Master Key locally. Fresh per-message working keys protect the contents with Threefish-512 and HMAC-SHA-512. Only the encrypted `.adc` container is transferred. The receiver verifies the authentication tag before recovering the plaintext. Sensitive memory buffers are cleansed on a best-effort basis.
 
@@ -30,7 +30,7 @@ make test
 
 Both participants must securely obtain the same 64-byte master key beforehand. Never publish or transmit it in plaintext. Only the .adc container needs to be transmitted.
 
-## ACKMP-3/512 v2 format
+## ACMKP-3/512 v2 format
 
 All fields are binary, in order:
 
@@ -45,7 +45,7 @@ All fields are binary, in order:
 
 L is the plaintext length, inferred from (file size - 104)/3. Limit: 16 MiB plaintext. Empty files supported.
 
-HKDF-SHA-512 derives two 64-byte secrets using the master key and salt, with distinct ASCII info labels ACKMP-3/512/v2/encryption-seed and ACKMP-3/512/v2/authentication. The final Threefish key is HMAC-SHA-512(authentication secret, encryption seed). K3 is Threefish-512 in counter mode: 72 rounds, zero tweak, 64-byte blocks with a little-endian 64-bit counter starting at zero and remaining bytes zero. Fresh random 32-byte salts are required for every encryption. MSG = plaintext XOR K1 XOR K2 XOR K3. HMAC authenticates all preceding bytes. The receiver verifies the tag before creating output.
+HKDF-SHA-512 derives two 64-byte secrets using the master key and salt, with distinct ASCII info labels ACKMP-3/512/v2/encryption-seed and ACKMP-3/512/v2/authentication. These legacy HKDF labels are intentionally retained for compatibility with existing v2 ciphertext after the protocol rename. The final Threefish key is HMAC-SHA-512(authentication secret, encryption seed). K3 is Threefish-512 in counter mode: 72 rounds, zero tweak, 64-byte blocks with a little-endian 64-bit counter starting at zero and remaining bytes zero. Fresh random 32-byte salts are required for every encryption. MSG = plaintext XOR K1 XOR K2 XOR K3. HMAC authenticates all preceding bytes. The receiver verifies the tag before creating output.
 
 Both derived secrets are inputs to the final encryption key, so merely skipping tag verification does not compensate for an incorrect authentication secret. Possession of the final encryption key itself still permits decryption. This construction is experimental and unaudited.
 
